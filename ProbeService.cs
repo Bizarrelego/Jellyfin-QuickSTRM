@@ -2569,7 +2569,12 @@ public sealed class ProbeService : IHostedService, IDisposable
                     item.Container = MediaSourceInterceptor.NormalizeContainer(item.Container, targetUrl ?? item.Path);
                 }
 
-                var streams = mediaInfo.MediaStreams?.ToList() ?? new List<MediaStream>();
+                // ffprobe only reports the streams inside the video, and SaveMediaStreams replaces the whole list. Carry over the
+                // external subtitle/audio files Jellyfin already resolved, or they vanish until the next forced refresh.
+                var streams = MergeExternalStreams(
+                    GetExistingStreams(item),
+                    mediaInfo.MediaStreams);
+                mediaInfo.MediaStreams = streams;
                 for (var i = 0; i < streams.Count; i++)
                 {
                     MediaSourceInterceptor.EnrichMediaStream(streams[i], i, item.Id);
@@ -2797,6 +2802,46 @@ public sealed class ProbeService : IHostedService, IDisposable
 
     private static bool HasDimensions(BaseItem item)
         => item.Width > 0 && item.Height > 0;
+
+    private IReadOnlyList<MediaStream>? GetExistingStreams(BaseItem item)
+    {
+        if (_mediaStreamRepository is null || item.Id == Guid.Empty)
+        {
+            return null;
+        }
+
+        try
+        {
+            return _mediaStreamRepository.GetMediaStreams(new MediaStreamQuery { ItemId = item.Id });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "QuickSTRM: Could not read existing media streams for {Name}; external subtitles may need a refresh", item.Name);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Combines freshly probed in-file streams with the external streams already stored for the item.
+    /// External streams come first, matching the order Jellyfin itself persists; files that no longer exist are dropped.
+    /// </summary>
+    internal static List<MediaStream> MergeExternalStreams(
+        IReadOnlyList<MediaStream>? existing,
+        IReadOnlyList<MediaStream>? probed)
+    {
+        var merged = new List<MediaStream>();
+        if (existing is not null)
+        {
+            merged.AddRange(existing.Where(s => s.IsExternal && !string.IsNullOrEmpty(s.Path) && File.Exists(s.Path)));
+        }
+
+        if (probed is not null)
+        {
+            merged.AddRange(probed);
+        }
+
+        return merged;
+    }
 
     public bool HasStreamInfo(BaseItem item)
     {
